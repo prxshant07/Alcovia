@@ -1,0 +1,220 @@
+{
+  "name": "StudyApp - Focus Session Reward Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "study-reward",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "webhookId": "study-reward-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// DEDUPLICATION NODE\n// Ensures exactly-once notification delivery per session.\n// The dedup key is sessionId.\n//\n// n8n has built-in deduplication, but we implement it\n// explicitly here for transparency and reliability.\n//\n// This is the n8n-side idempotency guard. The server-side\n// guard (notification_events table) is the primary defense.\n// This node is a secondary defense for n8n-internal retries.\n// ============================================================\n\nconst body = $input.first().json.body;\n\nconst sessionId = body.sessionId;\nconst eventId = body.eventId;\nconst studentId = body.studentId;\nconst streak = body.streak;\nconst coinsAwarded = body.coinsAwarded;\n\nif (!sessionId) {\n  throw new Error('Missing sessionId in webhook payload');\n}\n\n// Use n8n's static data to track processed sessions across executions\nconst staticData = $getWorkflowStaticData('global');\n\nif (!staticData.processedSessions) {\n  staticData.processedSessions = {};\n}\n\nconst alreadyProcessed = !!staticData.processedSessions[sessionId];\n\nif (alreadyProcessed) {\n  console.log(`[Dedup] Session ${sessionId} already processed — skipping notification`);\n  return [{\n    json: {\n      sessionId,\n      skipped: true,\n      reason: 'already_processed',\n      processedAt: staticData.processedSessions[sessionId]\n    }\n  }];\n}\n\n// Mark as processed\nstaticData.processedSessions[sessionId] = new Date().toISOString();\n\nconsole.log(`[Dedup] Processing new session: ${sessionId}`);\n\nreturn [{\n  json: {\n    sessionId,\n    eventId,\n    studentId,\n    streak,\n    coinsAwarded,\n    skipped: false,\n    message: `🎉 ${studentId} completed a focus session! Streak: ${streak} days. Earned ${coinsAwarded} coins!`\n  }\n}];"
+      },
+      "id": "dedup-node",
+      "name": "Deduplication Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "skip-check",
+              "leftValue": "={{ $json.skipped }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "skip-check",
+      "name": "Skip If Duplicate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [750, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:3000/mock-notification",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "sessionId",
+              "value": "={{ $json.sessionId }}"
+            },
+            {
+              "name": "message",
+              "value": "={{ $json.message }}"
+            },
+            {
+              "name": "streak",
+              "value": "={{ $json.streak }}"
+            },
+            {
+              "name": "coinsAwarded",
+              "value": "={{ $json.coinsAwarded }}"
+            },
+            {
+              "name": "studentId",
+              "value": "={{ $json.studentId }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "send-notification",
+      "name": "Send Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1000, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// LOGGING NODE\n// Records successful notification delivery.\n// ============================================================\n\nconst data = $input.first().json;\n\nconsole.log(JSON.stringify({\n  timestamp: new Date().toISOString(),\n  event: 'notification_sent',\n  sessionId: $('Deduplication Check').first().json.sessionId,\n  studentId: $('Deduplication Check').first().json.studentId,\n  streak: $('Deduplication Check').first().json.streak,\n  coinsAwarded: $('Deduplication Check').first().json.coinsAwarded,\n  status: 'success'\n}));\n\nreturn [{\n  json: {\n    logged: true,\n    timestamp: new Date().toISOString(),\n    sessionId: $('Deduplication Check').first().json.sessionId\n  }\n}];"
+      },
+      "id": "logging-node",
+      "name": "Log Success",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// SKIPPED LOGGING NODE\n// Records that a duplicate was detected and skipped.\n// ============================================================\n\nconst data = $input.first().json;\n\nconsole.log(JSON.stringify({\n  timestamp: new Date().toISOString(),\n  event: 'notification_skipped',\n  sessionId: data.sessionId,\n  reason: data.reason,\n  processedAt: data.processedAt\n}));\n\nreturn [{\n  json: {\n    skipped: true,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "skip-logging",
+      "name": "Log Skip",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1000, 450]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, sessionId: $('Deduplication Check').first().json.sessionId, skipped: $('Deduplication Check').first().json.skipped }) }}"
+      },
+      "id": "webhook-response",
+      "name": "Webhook Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1500, 300]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Deduplication Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deduplication Check": {
+      "main": [
+        [
+          {
+            "node": "Skip If Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip If Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Send Notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Notification": {
+      "main": [
+        [
+          {
+            "node": "Log Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Success": {
+      "main": [
+        [
+          {
+            "node": "Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Skip": {
+      "main": [
+        [
+          {
+            "node": "Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "studyapp",
+      "createdAt": "2024-01-01T00:00:00.000Z"
+    }
+  ],
+  "meta": {
+    "templateId": "studyapp-reward-notification"
+  },
+  "id": "studyapp-workflow-001",
+  "versionId": "1"
+}
